@@ -1,6 +1,11 @@
-import { FOLLOW_MAP_STACK_ID } from '../../policy.js';
+import { GOOGLE_3D_MAP_STACK_ID } from '../../policy.js';
 import { createMapsLoader } from './mapsLoader.js';
+import { getLocale } from '../../../../i18n/index.js';
 import { createGoogleViewer } from './viewer.js';
+import {
+  externalMediaAllowed,
+  onExternalMediaChange,
+} from '../../../../privacy/externalMedia.js';
 import {
   COLORS,
   GOOGLE_CREDIT_HTML,
@@ -44,11 +49,14 @@ function settleWithin(promise, { ms, signal, loader }) {
 /**
  * Google Street View provider: Google's panorama viewer and nearest-panorama
  * lookups. It draws no coverage; a click on a street opens the panorama.
+ * Where the host asks first (src/privacy/externalMedia.js), a switched-on
+ * provider reports `consentRequired` and asks Google nothing until the viewer
+ * allows it; the Street Level row offers Load and Always allow meanwhile.
  * @returns {import('../../registry.js').StreetLevelProvider}
  */
 export function createGoogleProvider({
   getApiKey,
-  loader = createMapsLoader({ getApiKey }),
+  loader = createMapsLoader({ getApiKey, getLanguage: getLocale }),
 }) {
   if (typeof getApiKey !== 'function')
     throw new TypeError('Google Street View needs getApiKey');
@@ -60,12 +68,14 @@ export function createGoogleProvider({
     requiresKeyId: GOOGLE_KEY_ID,
     pickPrefix: PICK_PREFIX.root,
     colors: COLORS,
-    credit: Object.freeze({ html: GOOGLE_CREDIT_HTML }),
+    // Google's attribution is shown on the map while its imagery is.
+    credit: Object.freeze({ html: GOOGLE_CREDIT_HTML, onMap: true }),
     groundClick: true,
     // Google's terms forbid Street View beside non-Google maps.
-    requiresMapStack: FOLLOW_MAP_STACK_ID,
+    requiresMapStack: GOOGLE_3D_MAP_STACK_ID,
     // Every panorama is billed to the Maps key.
     defaultOn: false,
+    billedPerImage: true,
     // All 360°, and no coverage for a date filter to thin.
     filters: [],
     marker: Object.freeze({ kind: 'view-cone', color: COLORS.coverage }),
@@ -86,8 +96,17 @@ export function createGoogleProvider({
       });
       const stopAuthWatch = loader.onAuthFailure(() => {
         // Switched off: its chip says so.
-        if (context.isActive?.())
+        if (context.isActive())
           context.actions.reportError(KEY_REJECTED_MESSAGE);
+        context.notify();
+      });
+      // Redraw the row when Google is allowed or refused, here or elsewhere;
+      // a refusal also closes its panorama.
+      const stopConsentWatch = onExternalMediaChange(() => {
+        if (!externalMediaAllowed('google')) {
+          context.actions.closeViewer?.();
+          viewer.unmount();
+        }
         context.notify();
       });
 
@@ -111,25 +130,26 @@ export function createGoogleProvider({
         destroy() {
           active = false;
           stopAuthWatch();
+          stopConsentWatch();
         },
-
-        refreshCoverage() {},
 
         /** No filter applies to Street View (see `filters`). */
         setFilter() {},
 
         coverageStats() {
           const keyRejected = loader.authFailed();
+          const consentRequired = !externalMediaAllowed('google');
           return {
             count: 0,
-            zoom: null,
-            kind: null,
             loading: false,
             hint:
-              !active || keyRequired || keyRejected ? '' : GROUND_CLICK_HINT,
+              !active || keyRequired || keyRejected || consentRequired
+                ? ''
+                : GROUND_CLICK_HINT,
             error: keyRejected ? KEY_REJECTED_MESSAGE : null,
             keyRequired,
             keyRejected,
+            consentRequired,
           };
         },
 
@@ -139,8 +159,10 @@ export function createGoogleProvider({
          * Nearest Google-collected outdoor panorama, or null. The imagery
          * filters do not apply (see `filters`).
          */
-        async nearestImage({ lat, lon }, { signal } = {}) {
+        async nearestImage({ lat, lon }, { signal, radiusM } = {}) {
           if (loader.authFailed()) throw new Error(KEY_REJECTED_MESSAGE);
+          // The core passes a radius only when wider, already capped.
+          const radius = radiusM ?? NEAREST_RADIUS_M;
           signal?.throwIfAborted();
           // Set once the caller has its answer (aborted, timed out, refused):
           // a lookup still waiting on Google's script then asks nothing.
@@ -153,7 +175,7 @@ export function createGoogleProvider({
             try {
               const { data } = await service.getPanorama({
                 location: { lat, lng: lon },
-                radius: NEAREST_RADIUS_M,
+                radius,
                 // Both: Google's own imagery, outdoors (sources intersect).
                 sources: [GOOGLE, OUTDOOR],
                 preference: lib.StreetViewPreference.NEAREST,

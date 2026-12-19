@@ -1,6 +1,12 @@
-import { createLineCoverage } from '../../lineCoverage.js';
+import {
+  LINE_CLICK_HINT,
+  createLineCoverage,
+  freshCoverage,
+} from '../../lineCoverage.js';
+import { createTileCache } from '../../tileCache.js';
+import { createLru } from '../../../../data/lru.js';
 import { createSequenceCones, thinImages } from '../../sequenceCones.js';
-import { metresBetween } from '../../view.js';
+import { approxDistanceM } from '../../../../data/approxDistance.js';
 import {
   chainSegments,
   maskedSegments,
@@ -9,19 +15,19 @@ import {
 } from './decode.js';
 import { createKartaViewSource } from './source.js';
 import { createKartaViewViewer } from './viewer.js';
+import { msg } from '../../../../i18n/index.js';
 import {
   ARCHIVED_MESSAGE,
   COLORS,
-  COVERAGE_MAX_HEIGHT_M,
   COVERAGE_NOUN,
-  COVERAGE_STREET_ZOOM_BELOW_M,
+  CITY_PROBE_RADIUS_M,
   COVERAGE_TUNING,
+  COVERAGE_ZOOMS,
   FILTERED_OUT_MESSAGE,
   KARTAVIEW_CREDIT_HTML,
   KARTAVIEW_LABEL,
   KARTAVIEW_NAME,
   KARTAVIEW_PROVIDER_ID,
-  LINE_CLICK_HINT,
   NEAREST_PROBES,
   NEAREST_RADIUS_M,
   NO_COVERAGE_HINT,
@@ -39,68 +45,10 @@ import {
 
 /** Photos kept in memory by id (sequence pages fill it). */
 const PHOTO_CACHE_SIZE = 4000;
+/** How long a photo whose files were missing stays skipped before it is asked again. */
+const GONE_RECHECK_MS = 5 * 60_000;
 /** Sequence pages kept in memory. */
 const PAGE_CACHE_SIZE = 12;
-/** Decoded coverage tiles kept, and for how long (masks too). */
-const TILE_CACHE_SIZE = 24;
-const TILE_CACHE_TTL_MS = 10 * 60_000;
-
-/** z14 near the street, z13 a little higher, nothing above. */
-export function kartaViewZoomFor(heightM) {
-  if (!Number.isFinite(heightM) || heightM > COVERAGE_MAX_HEIGHT_M) return null;
-  return {
-    zoom: heightM > COVERAGE_STREET_ZOOM_BELOW_M ? 13 : 14,
-    kind: 'sequence',
-  };
-}
-
-/** Least-recently-used map: reading an entry renews it. */
-function createLru(limit) {
-  const map = new Map();
-  return {
-    get(key) {
-      if (!map.has(key)) return undefined;
-      const value = map.get(key);
-      map.delete(key);
-      map.set(key, value);
-      return value;
-    },
-    set(key, value) {
-      map.delete(key);
-      map.set(key, value);
-      while (map.size > limit) map.delete(map.keys().next().value);
-    },
-    delete: (key) => map.delete(key),
-    clear: () => map.clear(),
-  };
-}
-
-/**
- * Loaded coverage tiles by `z/x/y`, at most `size`, each for `ttlMs`. KartaView
- * sends tiles uncompressed and uncacheable (hundreds of kB, seconds each), so
- * a pan back or a zoom across z13/z14 would fetch them all again.
- */
-export function createTileCache({
-  load,
-  size = TILE_CACHE_SIZE,
-  ttlMs = TILE_CACHE_TTL_MS,
-  now = Date.now,
-  keyOf = (tile) => `${tile.z}/${tile.x}/${tile.y}`,
-}) {
-  const kept = createLru(size);
-  return {
-    async get(tile, options) {
-      const key = keyOf(tile);
-      const entry = kept.get(key);
-      if (entry && now() - entry.at < ttlMs) return entry.tile;
-      const loaded = await load(tile, options);
-      kept.set(key, { at: now(), tile: loaded });
-      return loaded;
-    },
-    /** Drop every tile (the provider was switched off). */
-    clear: () => kept.clear(),
-  };
-}
 
 /** The 1-based page of a sequence that holds `index`, if no photo is missing. */
 function pageOf(index) {
@@ -135,8 +83,6 @@ export function createKartaViewProvider({
     filters: Object.freeze(['pano', 'since']),
     // SINCE is the upload date for KartaView: the panel notes it.
     sinceBasis: 'upload',
-    // Its lines are streets, not sequences: a selected drive shows as cones.
-    highlightsSequence: false,
     coverageLabel: Object.freeze({
       noun: COVERAGE_NOUN,
       action: LINE_CLICK_HINT,
@@ -147,30 +93,14 @@ export function createKartaViewProvider({
         context,
         services: context.services,
         viewer: null,
-        keyRequired: false,
-        keyRejected: false,
-        statusKnown: true,
-        coverage: {
-          zoom: null,
-          tiles: new Map(),
-          stale: new Map(),
-          staleTimer: null,
-          pending: new Map(),
-          lastError: null,
-          holdUntil: 0,
-          holdTimer: null,
-          debounceTimer: null,
-          removeCameraListener: null,
-          terrainReady: null,
-          hint: '',
-          kind: null,
-        },
+        coverage: freshCoverage({ keyless: true }),
         sequence: {
           selectedId: null,
           images: [],
-          cache: new Map(),
-          collection: null,
+          ground: null,
+          set: null,
           loading: false,
+          error: null,
           abort: null,
         },
       };
@@ -195,7 +125,8 @@ export function createKartaViewProvider({
         const cached = photos.get(photoId);
         if (cached) return cached;
         const photo = remember(await source.getPhoto(photoId, { signal }));
-        if (!photo) throw new Error('KartaView has no position for this photo');
+        if (!photo)
+          throw new Error(msg('KartaView has no position for this photo'));
         return photo;
       }
 
@@ -217,7 +148,7 @@ export function createKartaViewProvider({
                   .sort(
                     (a, b) => (a.sequenceIndex ?? 0) - (b.sequenceIndex ?? 0),
                   ),
-                metresBetween,
+                approxDistanceM,
               );
               // The open photo may have just learnt which way it looked. The
               // page is good whatever the viewer is doing.
@@ -303,29 +234,50 @@ export function createKartaViewProvider({
       }
 
       /**
-       * Photo id → whether its file is there (archived ones are not). Only
-       * a definite answer is kept: a storage hiccup is asked again next
-       * time, and meanwhile the photo is tried. A probe is shared, so it
-       * runs to its own timeout rather than any one caller's abort.
+       * Photo id → whether it can be shown: its large thumbnail or its full
+       * photo is there (archived ones have neither). The viewer shows either,
+       * so only both missing hides a photo. A KartaView hiccup is asked again
+       * next time, and meanwhile the photo is tried; a missing answer is
+       * asked again after GONE_RECHECK_MS, as the proxy's "missing" can be
+       * a passing fault. A probe is shared, so it runs to its own timeout
+       * rather than any one caller's abort.
        */
       const probes = createLru(PHOTO_CACHE_SIZE);
       function showable(photo) {
-        if (!photo?.urls?.view) return Promise.resolve(false);
-        let probe = probes.get(photo.id);
-        if (!probe) {
-          probe = source.probeImage(photo.urls.view).then(
-            (answer) => {
-              if (answer === null) probes.delete(photo.id);
-              return answer !== false;
-            },
-            () => {
-              probes.delete(photo.id);
-              return true;
-            },
+        const files = [
+          ...new Set([photo?.urls?.view, photo?.urls?.full]),
+        ].filter(Boolean);
+        if (!files.length) return Promise.resolve(false);
+        let entry = probes.get(photo.id);
+        if (entry?.recheckAt <= Date.now()) entry = null;
+        if (!entry) {
+          const fresh = { recheckAt: Infinity, probe: null };
+          const forget = () => {
+            if (probes.get(photo.id) === fresh) probes.delete(photo.id);
+          };
+          const asks = files.map((url) =>
+            source.probeImage(url).catch(() => null),
           );
-          probes.set(photo.id, probe);
+          // Either file found settles it at once.
+          const found = Promise.any(
+            asks.map((ask) =>
+              ask.then((answer) => (answer === true ? true : Promise.reject())),
+            ),
+          ).catch(() => null);
+          const all = Promise.all(asks).then((answers) => {
+            if (answers.includes(true)) return true;
+            if (answers.includes(null)) {
+              forget();
+              return true;
+            }
+            fresh.recheckAt = Date.now() + GONE_RECHECK_MS;
+            return false;
+          });
+          fresh.probe = Promise.race([found.then((hit) => hit ?? all), all]);
+          probes.set(photo.id, fresh);
+          entry = fresh;
         }
-        return probe;
+        return entry.probe;
       }
 
       // A tile's way segments, kept a while: panning back, or a filter
@@ -386,7 +338,7 @@ export function createKartaViewProvider({
       const coverage = createLineCoverage({
         state,
         fetchTile,
-        zoomFor: kartaViewZoomFor,
+        zooms: COVERAGE_ZOOMS,
         colors: COLORS,
         pickPrefix: PICK_PREFIX.line,
         renderKey: 'kartaview-coverage',
@@ -395,6 +347,8 @@ export function createKartaViewProvider({
         // Filtered on the way in (fetchTile): a line has no date to test.
         passes: () => true,
       });
+      // Its lines are streets, not drives: a selected drive shows as cones
+      // only, so the coverage is never highlighted.
 
       const cones = createSequenceCones({
         state,
@@ -435,7 +389,7 @@ export function createKartaViewProvider({
       /** Sequence id → its photo count from KartaView (asked once). */
       const counts = new Map();
       function countPhotos(sequenceId) {
-        if (counts.has(sequenceId) || !source.getSequenceCount) return;
+        if (counts.has(sequenceId)) return;
         counts.set(sequenceId, undefined);
         source.getSequenceCount(sequenceId).then(
           (count) => {
@@ -451,7 +405,10 @@ export function createKartaViewProvider({
 
       /** ‹ › open through the core (loading, errors, cones), camera still. */
       function openStepped(photoId) {
-        context.actions.openImage(photoId, { frame: false });
+        return context.actions.openImage(photoId, {
+          frame: false,
+          request: false,
+        });
       }
 
       /**
@@ -475,8 +432,8 @@ export function createKartaViewProvider({
       }
 
       const viewer = createKartaViewViewer({
-        getPhoto: async (photoId) => {
-          const photo = await getPhoto(photoId);
+        getPhoto: async (photoId, options) => {
+          const photo = await getPhoto(photoId, options);
           if (photo.sequenceId) anchors.set(photo.sequenceId, photo);
           return photo;
         },
@@ -491,16 +448,71 @@ export function createKartaViewProvider({
             .open(photoId)
             .catch((error) =>
               context.actions.reportError(
-                error?.message || 'The KartaView photo could not be loaded',
+                error?.message ||
+                  msg('The KartaView photo could not be loaded'),
+                photoId,
               ),
             ),
+        // Esc in the viewer clears the selected drive, as the panel says.
+        onEscape: () => {
+          if (!state.sequence.selectedId) return false;
+          cones.clearSelection();
+          drawnPage = null;
+          return true;
+        },
         render: context.services?.render,
         ...viewerOptions,
       });
 
+      /** The nearest showable photo of `records` within `radius` of `point` under `filter`; how many passed and how many the filter dropped. */
+      async function nearestShowable(records, point, { radius, filter, keep }) {
+        const near = [];
+        let filteredOut = 0;
+        for (const record of records) {
+          const photo = keep(record);
+          if (!photo?.urls?.view) continue;
+          const metres = approxDistanceM(point, photo);
+          if (metres > radius) continue;
+          if (!passesKartaViewFilter(photo, filter)) filteredOut++;
+          else near.push({ photo, metres });
+        }
+        near.sort((a, b) => a.metres - b.metres);
+        // Archived photos (409) and file-less records do not count. Probed
+        // side by side (photo storage is not the API host): the nearest one
+        // that answers wins.
+        const candidates = near.slice(0, NEAREST_PROBES);
+        const answers = await Promise.all(
+          candidates.map(({ photo }) => showable(photo)),
+        );
+        return {
+          hit: candidates.find((_, i) => answers[i])?.photo ?? null,
+          near: near.length,
+          filteredOut,
+        };
+      }
+
       return {
         async status() {
           return { configured: true };
+        },
+
+        /** Whether a photo that passes the filter and can be shown lies within CITY_PROBE_RADIUS_M of a point: the position of a picture that confirms it, or false. */
+        async hasImageryNear({ lat, lon }, { signal } = {}) {
+          const filter = context.getFilter();
+          const records = await source.nearestPhotos(
+            { lat, lon, filter, radius: CITY_PROBE_RADIUS_M },
+            { signal, cityProbe: true },
+          );
+          const { hit } = await nearestShowable(
+            records,
+            { lat, lon },
+            {
+              radius: CITY_PROBE_RADIUS_M,
+              filter,
+              keep: normalizePhoto,
+            },
+          );
+          return hit ? { lat: hit.lat, lon: hit.lon } : false;
         },
 
         init(cesiumViewer) {
@@ -518,7 +530,7 @@ export function createKartaViewProvider({
         deactivate() {
           coverage.detach();
           coverage.clear();
-          coverage.resetErrors();
+          coverage.unblock();
           cones.clearSelection();
           cones.setVisible(false);
           drawnPage = null;
@@ -527,20 +539,18 @@ export function createKartaViewProvider({
           masks.clear();
         },
 
-        destroy(cesiumViewer) {
+        destroy() {
           coverage.detach();
           coverage.clear();
-          coverage.resetErrors();
-          cones.destroy(cesiumViewer);
+          coverage.unblock();
+          cones.destroy();
           tiles.clear();
           masks.clear();
         },
 
-        refreshCoverage: () => coverage.refresh(),
-
         /**
          * The filter changed: the lines come from KartaView again under it
-         * (the old ones show meanwhile), the cones are drawn again.
+         * (cleared until they come), the cones are drawn again.
          */
         setFilter() {
           const query = tileFilterQuery(context.getFilter());
@@ -551,29 +561,20 @@ export function createKartaViewProvider({
           cones.rerender();
         },
 
-        setSurface() {
-          coverage.setSurface();
-          cones.rerender();
-        },
+        coverageNear: (point, radiusKm, rect, clip) =>
+          coverage.linesNear(point, radiusKm, rect, clip),
 
+        /** Keyless; an empty view that has loaded says there is nothing here. */
         coverageStats() {
-          const { hint } = state.coverage;
-          const count = coverage.sequenceCount();
-          const loading = state.coverage.pending.size > 0;
+          const stats = coverage.stats();
           const empty =
             state.coverage.zoom !== null &&
-            !loading &&
-            count === 0 &&
-            !state.coverage.lastError;
+            !stats.loading &&
+            stats.count === 0 &&
+            !stats.error;
           return {
-            count,
-            zoom: state.coverage.zoom,
-            kind: state.coverage.kind,
-            loading,
-            hint: hint || (empty ? NO_COVERAGE_HINT : ''),
-            error: state.coverage.lastError,
-            keyRequired: false,
-            keyRejected: false,
+            ...stats,
+            hint: stats.hint || (empty ? NO_COVERAGE_HINT : ''),
           };
         },
 
@@ -591,7 +592,7 @@ export function createKartaViewProvider({
           return false;
         },
 
-        // Never from the cache: it is keyed by sequence, the cones by page.
+        // Always loaded afresh: the cones show the page of the photo open now.
         selectSequence: (sequenceId) =>
           cones.select(sequenceId, { force: true }),
         clearSequence: () => {
@@ -605,6 +606,7 @@ export function createKartaViewProvider({
             counts.get(state.sequence.selectedId) ??
             state.sequence.images.length,
           loading: state.sequence.loading,
+          error: state.sequence.error,
         }),
 
         /**
@@ -618,26 +620,13 @@ export function createKartaViewProvider({
             { lat, lon, filter },
             { signal },
           );
-          const near = [];
-          let filteredOut = 0;
-          for (const record of records) {
-            const photo = remember(record);
-            if (!photo?.urls.view) continue;
-            const metres = metresBetween({ lat, lon }, photo);
-            if (metres > NEAREST_RADIUS_M) continue;
-            if (!passesKartaViewFilter(photo, filter)) filteredOut++;
-            else near.push({ photo, metres });
-          }
-          near.sort((a, b) => a.metres - b.metres);
-          // Probed side by side (photo storage is not the API host): the
-          // nearest one that answers wins.
-          const candidates = near.slice(0, NEAREST_PROBES);
-          const answers = await Promise.all(
-            candidates.map(({ photo }) => showable(photo, { signal })),
+          const { hit, near, filteredOut } = await nearestShowable(
+            records,
+            { lat, lon },
+            { radius: NEAREST_RADIUS_M, filter, keep: remember },
           );
-          const hit = candidates.find((_, i) => answers[i]);
-          if (hit) return hit.photo.id;
-          if (near.length) throw new Error(ARCHIVED_MESSAGE);
+          if (hit) return hit.id;
+          if (near) throw new Error(ARCHIVED_MESSAGE);
           if (filteredOut) throw new Error(FILTERED_OUT_MESSAGE);
           return null;
         },
